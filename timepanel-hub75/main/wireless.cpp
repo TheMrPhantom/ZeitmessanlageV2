@@ -2,7 +2,6 @@
 
 #include <cstring>
 
-#include "TimepanelProtocol.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
@@ -12,6 +11,7 @@ namespace {
 
 constexpr size_t DUPLICATE_CACHE_SIZE = 16;
 constexpr int64_t DUPLICATE_WINDOW_US = 2000000;
+constexpr uint16_t IEEE80211_FCS_LEN = 4;
 
 struct PacketSignature {
     bool valid = false;
@@ -24,6 +24,7 @@ struct PacketSignature {
 struct WirelessCommand {
     uint8_t command = 0;
     TimepanelCompetitorPayload competitor{};
+    TimepanelCountdownPayload countdown{};
     uint32_t value = 0;
 };
 
@@ -188,14 +189,25 @@ bool parse_wireless_command(const uint8_t *frame,
         return true;
     }
     case TIMEPANEL_COMMAND_START:
-    case TIMEPANEL_COMMAND_STOP:
-    case TIMEPANEL_COMMAND_PARCOURS: {
+    case TIMEPANEL_COMMAND_STOP: {
         if (payload_len < sizeof(TimepanelU32Payload)) {
             return false;
         }
         TimepanelU32Payload payload_value{};
         std::memcpy(&payload_value, payload, sizeof(payload_value));
         command.value = payload_value.value;
+        return true;
+    }
+    case TIMEPANEL_COMMAND_PARCOURS: {
+        if (payload_len == sizeof(TimepanelU32Payload)) {
+            command.countdown = DEFAULT_PARCOURS_COUNTDOWN;
+            std::memcpy(&command.countdown, payload, sizeof(TimepanelU32Payload));
+            return true;
+        }
+        if (payload_len < sizeof(command.countdown)) {
+            return false;
+        }
+        std::memcpy(&command.countdown, payload, sizeof(command.countdown));
         return true;
     }
     case TIMEPANEL_COMMAND_FAULT:
@@ -223,7 +235,10 @@ void wifi_promiscuous_cb(void *buf, wifi_promiscuous_pkt_type_t type)
 
     const auto *pkt = static_cast<const wifi_promiscuous_pkt_t *>(buf);
     WirelessCommand command{};
-    if (parse_wireless_command(pkt->payload, pkt->rx_ctrl.sig_len, command)) {
+    // The reported length includes the FCS, which is not part of the command.
+    const uint16_t frame_len = pkt->rx_ctrl.sig_len;
+    if (frame_len >= IEEE80211_FCS_LEN &&
+        parse_wireless_command(pkt->payload, frame_len - IEEE80211_FCS_LEN, command)) {
         xQueueSend(s_wireless_command_queue, &command, 0);
     }
 }
@@ -264,7 +279,7 @@ void wireless_command_task(void *)
             apply_runner_command_dis();
             break;
         case TIMEPANEL_COMMAND_PARCOURS:
-            apply_parcours_command_start(command.value);
+            apply_parcours_command_start(command.countdown);
             break;
         default:
             break;

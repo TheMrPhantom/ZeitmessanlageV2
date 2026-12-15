@@ -11,6 +11,8 @@ void sendTimeToNetwork(int *timeElapsed);
 extern int64_t lastTriggerTime;
 #define TIMER_RESET 0
 #define TIMER_RESTART_LAST_TRIGGER 1
+#define TIMER_START_PARCOURS 2
+#define TIMER_START_HELPER_PAUSE 3
 
 typedef struct TimerTrigger
 {

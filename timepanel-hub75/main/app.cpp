@@ -46,26 +46,16 @@ void switch_to_runner_preview()
                         std::memory_order_release);
 }
 
-void switch_to_parcours_intro()
-{
-    switch_to_parcours_intro(TIMER_SECONDS * 1000U);
-}
-
-void switch_to_parcours_intro(uint32_t duration_ms)
+void apply_parcours_command_start(TimepanelCountdownPayload countdown)
 {
     const int64_t now_us = esp_timer_get_time();
     mark_timepanel_activity(now_us);
-    g_parcours_duration_ms.store(std::max<uint32_t>(1000, duration_ms),
-                                 std::memory_order_release);
+    countdown.duration_ms = std::max<uint32_t>(1000, countdown.duration_ms);
+    g_parcours_countdown.store(countdown, std::memory_order_release);
     g_frizzles_reset_requested.store(true, std::memory_order_release);
     g_screen_started_us.store(now_us, std::memory_order_release);
     g_screen_mode.store(static_cast<int>(ScreenMode::ParcoursIntro),
                         std::memory_order_release);
-}
-
-void apply_parcours_command_start(uint32_t duration_ms)
-{
-    switch_to_parcours_intro(duration_ms);
 }
 
 void button_task(void *)
@@ -104,7 +94,7 @@ void button_task(void *)
                 const ScreenMode mode = static_cast<ScreenMode>(
                     g_screen_mode.load(std::memory_order_acquire));
                 if (mode == ScreenMode::RunnerPreview) {
-                    switch_to_parcours_intro();
+                    apply_parcours_command_start(DEFAULT_PARCOURS_COUNTDOWN);
                 } else {
                     switch_to_runner_preview();
                 }
@@ -201,7 +191,7 @@ void ui_task(void *)
         case ScreenMode::ParcoursTimer:
             last_static_mode = -1;
             if (elapsed_ms >=
-                g_parcours_duration_ms.load(std::memory_order_acquire) +
+                g_parcours_countdown.load(std::memory_order_acquire).duration_ms +
                     COUNTDOWN_FINISHED_HOLD_MS) {
                 g_screen_started_us.store(now_us, std::memory_order_release);
                 g_screen_mode.store(static_cast<int>(ScreenMode::ParcoursWhoosh),

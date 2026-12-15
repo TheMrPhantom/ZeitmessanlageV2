@@ -26,6 +26,12 @@ menu "EDIT HERE: Zeitmessanlage configuration"
         default y
         help
             Send timer, result and parcours commands to the HUB75 timepanel.
+    config HELPER_PAUSE_SECONDS
+        int "Helferpause duration in seconds"
+        range 1 3600
+        default 300
+        help
+            Countdown duration when DIS is held as the long Reset press triggers.
     config TIMEPANEL_MAC_ID
         hex "timepanel_mac_id"
         range 0x0000 0xFFFF

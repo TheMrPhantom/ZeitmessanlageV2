@@ -16,6 +16,7 @@
 #include "GPIOPins.h"
 #include "LoraNetwork.h"
 #include "TimepanelClient.h"
+#include "Timer.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -214,7 +215,7 @@ static void setup_parcours_intro_screen(void)
 
 }
 
-static void render_parcours_intro_frame(int elapsed_ms, int duration_ms)
+static void render_countdown_intro_frame(int elapsed_ms, int duration_ms, bool helper_pause)
 {
     if (duration_ms <= 0)
     {
@@ -225,6 +226,14 @@ static void render_parcours_intro_frame(int elapsed_ms, int duration_ms)
 
     lvgl_port_lock(-1);
     setup_parcours_intro_screen();
+    const char *text = helper_pause ? "Helferpause" : "Parcoursbegehung\njetzt!";
+    if (strcmp(lv_label_get_text(parcours_intro_label), text) != 0)
+    {
+        const lv_color_t color = lv_color_hex(helper_pause ? TIMEPANEL_HELPER_PAUSE_COLOR : 0x1064ff);
+        lv_label_set_text_static(parcours_intro_label, text);
+        lv_obj_set_style_text_color(parcours_intro_label, color, 0);
+        lv_obj_set_style_bg_color(parcours_progress_fill, color, 0);
+    }
     if (lv_scr_act() != parcours_intro_screen)
     {
         lv_scr_load(parcours_intro_screen);
@@ -263,9 +272,8 @@ static void display_competitor(const TimepanelCompetitorPayload *competitor)
     lvgl_port_unlock();
 }
 
-static bool handle_countdown_aux_message(SevenSegmentDisplay *message,
-                                         int *countdown_duration_ms,
-                                         int *end_time_ms)
+static bool handle_countdown_intro_message(const SevenSegmentDisplay *message,
+                                           SevenSegmentDisplay *countdown)
 {
     switch (message->type)
     {
@@ -274,13 +282,9 @@ static bool handle_countdown_aux_message(SevenSegmentDisplay *message,
         setMilliseconds(0);
         return false;
     case SEVEN_SEGMENT_COUNTDOWN:
-        if (message->time > 0 && countdown_duration_ms != NULL)
+        if (message->time > 0)
         {
-            *countdown_duration_ms = message->time;
-        }
-        if (end_time_ms != NULL && countdown_duration_ms != NULL)
-        {
-            *end_time_ms = (int)pdTICKS_TO_MS(xTaskGetTickCount()) + *countdown_duration_ms;
+            *countdown = *message;
         }
         return true;
     case SEVEN_SEGMENT_SENSOR_STATUS:
@@ -303,7 +307,7 @@ static bool handle_countdown_aux_message(SevenSegmentDisplay *message,
     }
 }
 
-static bool run_parcours_controller_intro(int *countdown_duration_ms)
+static bool run_countdown_intro(SevenSegmentDisplay *countdown)
 {
     static const int INTRO_MS = 5000;
     const int intro_started_ms = (int)pdTICKS_TO_MS(xTaskGetTickCount());
@@ -312,12 +316,12 @@ static bool run_parcours_controller_intro(int *countdown_duration_ms)
     {
         const int elapsed_ms =
             (int)pdTICKS_TO_MS(xTaskGetTickCount()) - intro_started_ms;
-        render_parcours_intro_frame(elapsed_ms, INTRO_MS);
+        render_countdown_intro_frame(elapsed_ms, INTRO_MS, countdown->helper_pause);
 
         SevenSegmentDisplay queued;
         if (xQueueReceive(sevenSegmentQueue, &queued, pdMS_TO_TICKS(50)))
         {
-            if (!handle_countdown_aux_message(&queued, countdown_duration_ms, NULL))
+            if (!handle_countdown_intro_message(&queued, countdown))
             {
                 return false;
             }
@@ -356,6 +360,9 @@ void Seven_Segment_Task(void *params)
 
             case SEVEN_SEGMENT_COUNTDOWN:
                 handleCountdown(toDisplay);
+                break;
+
+            case SEVEN_SEGMENT_COUNTDOWN_RESET:
                 break;
 
             case SEVEN_SEGMENT_COMPETITOR:
@@ -403,6 +410,7 @@ void Seven_Segment_Task(void *params)
             case SEVEN_SEGMENT_RESET_FAULT_REFUSAL:
                 lvgl_port_lock(-1);
                 remove_vorlaeufig();
+                dis_preview_active = false;
                 if (faults && refusals)
                 {
                     lv_label_set_text(faults, "0");
@@ -1163,15 +1171,15 @@ void del_reset_button()
 
 void handleCountdown(SevenSegmentDisplay toDisplay)
 {
-    int countdown_duration_ms = toDisplay.time;
     timepanel_set_parcours_timer_active(true);
 
-    if (!run_parcours_controller_intro(&countdown_duration_ms))
+    if (!run_countdown_intro(&toDisplay))
     {
         timepanel_set_parcours_timer_active(false);
         return;
     }
 
+    int countdown_duration_ms = toDisplay.time;
     int startTime = (int)pdTICKS_TO_MS(xTaskGetTickCount());
     int endTime = startTime + countdown_duration_ms;
     int remainingTime = endTime - (int)pdTICKS_TO_MS(xTaskGetTickCount());
@@ -1423,16 +1431,8 @@ void draw_line(int x1, int y1, int x2, int y2)
 
 void reset_btn_event_cb(lv_event_t *e)
 {
-    int toSend = 0;
+    int toSend = TIMER_RESET;
     xQueueSend(resetQueue, &toSend, 0);
-    resetCountdown();
-}
-
-void resetCountdown()
-{
-    SevenSegmentDisplay reset;
-    reset.type = SEVEN_SEGMENT_COUNTDOWN_RESET;
-    xQueueSend(sevenSegmentQueue, &reset, 0);
 }
 
 void displayFault(int start, int stop)

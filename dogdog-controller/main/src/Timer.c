@@ -1,5 +1,6 @@
 #include "Timer.h"
 #include <stdio.h>
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -239,16 +240,37 @@ void Timer_Task(void *params)
                 stopTimer();
                 timerTime = 0;
                 horn_timer_broadcast_reset();
-                timepanel_send_reset();
+                const bool helper_pause = resetCause == TIMER_START_HELPER_PAUSE;
+                const bool start_countdown = helper_pause || resetCause == TIMER_START_PARCOURS;
+                if (!start_countdown)
+                {
+                    timepanel_send_reset();
+                }
 
                 int64_t x = -2;
                 xQueueSend(timeQueue, &x, 0);
 
-                SevenSegmentDisplay toSend;
-                toSend.type = SEVEN_SEGMENT_SET_TIME;
-                toSend.time = 0;
+                SevenSegmentDisplay toSend = {.type = SEVEN_SEGMENT_COUNTDOWN_RESET};
                 xQueueSend(sevenSegmentQueue, &toSend, pdMS_TO_TICKS(500));
-                ESP_LOGI(TIMER_TAG, "Reset timer");
+                toSend.type = SEVEN_SEGMENT_RESET_FAULT_REFUSAL;
+                xQueueSend(sevenSegmentQueue, &toSend, pdMS_TO_TICKS(500));
+                toSend.type = SEVEN_SEGMENT_SET_TIME;
+                xQueueSend(sevenSegmentQueue, &toSend, pdMS_TO_TICKS(500));
+
+                if (start_countdown)
+                {
+                    const uint32_t duration_ms = helper_pause ? CONFIG_HELPER_PAUSE_SECONDS * 1000U : 60 * 7 * 1000;
+                    timepanel_send_parcours_timer(duration_ms, helper_pause);
+                    toSend.type = SEVEN_SEGMENT_COUNTDOWN;
+                    toSend.time = duration_ms;
+                    toSend.helper_pause = helper_pause;
+                    xQueueSend(sevenSegmentQueue, &toSend, pdMS_TO_TICKS(500));
+                    ESP_LOGI(TIMER_TAG, "%s countdown started", helper_pause ? "Helferpause" : "Parcours");
+                }
+                else
+                {
+                    ESP_LOGI(TIMER_TAG, "Reset timer");
+                }
             }
         }
 

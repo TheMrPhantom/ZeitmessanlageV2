@@ -26,6 +26,7 @@
 #include "esp_lvgl_port.h"
 #include "hub75.h"
 #include "lvgl.h"
+#include "TimepanelProtocol.h"
 extern "C" {
 #include "OTA.h"
 }
@@ -76,6 +77,14 @@ inline constexpr uint32_t RUN_WHITE = 0xffffff;
 inline constexpr uint32_t RUN_GREEN = 0x2dff68;
 inline constexpr uint32_t RUN_ORANGE = 0xff8a00;
 inline constexpr uint32_t RUN_RED = 0xff1515;
+
+inline constexpr TimepanelCountdownPayload DEFAULT_PARCOURS_COUNTDOWN{
+    .duration_ms = TIMER_SECONDS * 1000U,
+    .flags = 0,
+    .red = static_cast<uint8_t>(START_BLUE >> 16),
+    .green = static_cast<uint8_t>(START_BLUE >> 8),
+    .blue = static_cast<uint8_t>(START_BLUE),
+};
 
 inline constexpr size_t RUNNER_NAME_TEXT_SIZE = 32;
 inline constexpr size_t RUNNER_FULL_NAME_TEXT_SIZE = 64;
@@ -214,7 +223,7 @@ extern std::atomic<int> g_screen_mode;
 extern std::atomic<int64_t> g_screen_started_us;
 extern std::atomic<int64_t> g_last_activity_us;
 extern std::atomic<int64_t> g_power_status_icon_until_us;
-extern std::atomic<int64_t> g_parcours_duration_ms;
+extern std::atomic<TimepanelCountdownPayload> g_parcours_countdown;
 extern std::atomic_bool g_frizzles_reset_requested;
 extern std::atomic<uint32_t> g_runner_revision;
 extern std::array<uint8_t, DISPLAY_STRIDE_BYTES * DISPLAY_HEIGHT>
@@ -240,7 +249,7 @@ void apply_runner_command_stop(int elapsed_ms);
 void apply_runner_command_fault(int faults);
 void apply_runner_command_refusal(int refusals);
 void apply_runner_command_dis();
-void apply_parcours_command_start(uint32_t duration_ms);
+void apply_parcours_command_start(TimepanelCountdownPayload countdown);
 
 uint16_t rgb565_from_rgb(const RgbPixel &pixel);
 RgbPixel make_rgb(uint32_t color);
@@ -343,7 +352,5 @@ void initialize_wireless_receiver();
 void mark_timepanel_activity();
 void mark_timepanel_activity(int64_t now_us);
 void switch_to_runner_preview();
-void switch_to_parcours_intro();
-void switch_to_parcours_intro(uint32_t duration_ms);
 void button_task(void *);
 void ui_task(void *);

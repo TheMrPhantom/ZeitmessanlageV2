@@ -132,6 +132,27 @@ static void send_dis_key_to_pc()
     }
 }
 
+static void queue_reset_button_command(int command)
+{
+    if (xQueueSend(resetQueue, &command, pdMS_TO_TICKS(50)) != pdTRUE)
+    {
+        ESP_LOGW(TAG, "Could not queue Reset button action");
+        return;
+    }
+
+    if (IS_SIMPLE_AGILITY_MODE || IS_THS_MODE)
+    {
+        if (sensors_active)
+        {
+            printf("e00000,00\n");
+        }
+        else
+        {
+            sendKey(HID_KEY_N);
+        }
+    }
+}
+
 static void IRAM_ATTR gpio_interrupt_handler(void *args)
 {
     int pinNumber = (int)args;
@@ -176,10 +197,12 @@ void Button_Input_Task(void *params)
 
     sensor_interrupt_t sensor_interrupt;
 
+    const TickType_t reset_release_debounce = pdMS_TO_TICKS(30);
     TickType_t reset_pressed = xTaskGetTickCount();
+    TickType_t reset_released = reset_pressed - reset_release_debounce;
     TickType_t dis_pressed = reset_pressed;
-    int countdown_sent = 1;
-    bool reset_ignore_until_release = false;
+    bool reset_press_pending = false;
+    bool dis_ignore_until_release = false;
     bool dis_press_pending = false;
     bool dis_long_press_sent = false;
     bool dis_feedback_shown = false;
@@ -260,14 +283,26 @@ void Button_Input_Task(void *params)
 
             ESP_LOGI(TAG, "Button transition on Pin: %i with state %i", event.pinNumber, event.edge);
 
-            if (event.edge == GPIO_INTR_POSEDGE && event.pinNumber == BUTTON_INPUT_GPIO_TYPE_RESET && reset_ignore_until_release)
+            if (event.pinNumber == BUTTON_INPUT_GPIO_TYPE_RESET)
             {
-                reset_ignore_until_release = false;
-                ESP_LOGI(TAG, "Reset release after countdown");
+                if (event.edge == GPIO_INTR_POSEDGE)
+                {
+                    reset_released = event.captured_at;
+                }
+                else if ((TickType_t)(event.captured_at - reset_released) >= reset_release_debounce)
+                {
+                    // Finish a released press before a later press from the same queue batch.
+                    if (reset_press_pending)
+                    {
+                        queue_reset_button_command(TIMER_RESET);
+                    }
+                    reset_pressed = event.captured_at;
+                    reset_press_pending = true;
+                }
             }
-            else if (event.edge == GPIO_INTR_POSEDGE && event.pinNumber == BUTTON_INPUT_GPIO_TYPE_DIS && dis_press_pending)
+            else if (event.edge == GPIO_INTR_POSEDGE && event.pinNumber == BUTTON_INPUT_GPIO_TYPE_DIS)
             {
-                if (!dis_long_press_sent)
+                if (dis_press_pending && !dis_long_press_sent)
                 {
                     send_dis_key_to_pc();
                     if (dis_feedback_shown)
@@ -277,6 +312,12 @@ void Button_Input_Task(void *params)
                 }
                 dis_press_pending = false;
                 dis_feedback_shown = false;
+                if (dis_ignore_until_release)
+                {
+                    // Apply the press debounce to the release of the shortcut.
+                    button_state[i].last_press = event.captured_at;
+                }
+                dis_ignore_until_release = false;
             }
             else if (event.edge == GPIO_INTR_NEGEDGE)
             {
@@ -332,40 +373,17 @@ void Button_Input_Task(void *params)
                     glow_state.pinNumber = BUTTON_GLOW_GPIO_TYPE_DIS;
                     xQueueSend(buttonQueue, &glow_state, pdMS_TO_TICKS(50));
                 }
-                else if (event.pinNumber == BUTTON_INPUT_GPIO_TYPE_RESET)
+                else if (event.pinNumber == BUTTON_INPUT_GPIO_TYPE_DIS)
                 {
-                    if (reset_ignore_until_release)
+                    if (dis_ignore_until_release)
                     {
-                        ESP_LOGI(TAG, "Ignoring reset press while waiting for release after countdown");
                         continue;
                     }
-
-                    glow_state_t glow_state;
-                    glow_state.state = 0;
-                    glow_state.pinNumber = BUTTON_GLOW_GPIO_TYPE_RESET;
-
-                    reset_pressed = event.captured_at;
-                    countdown_sent = 0;
-
-                    xQueueSend(buttonQueue, &glow_state, pdMS_TO_TICKS(50));
-                    int toSend = 0;
-                    xQueueSend(resetQueue, &toSend, 0);
-
-                    SevenSegmentDisplay toSendSevenSegment;
-                    toSendSevenSegment.type = SEVEN_SEGMENT_COUNTDOWN_RESET;
-                    xQueueSend(sevenSegmentQueue, &toSendSevenSegment, 0);
-
-                    toSendSevenSegment.type = SEVEN_SEGMENT_RESET_FAULT_REFUSAL;
-                    xQueueSend(sevenSegmentQueue, &toSendSevenSegment, pdMS_TO_TICKS(500));
-
-                    if ((IS_SIMPLE_AGILITY_MODE || IS_THS_MODE) && !sensors_active)
-                    {
-                        sendKey(HID_KEY_N);
-                    }
-                    if ((IS_SIMPLE_AGILITY_MODE || IS_THS_MODE) && sensors_active)
-                    {
-                        printf("e00000,00\n");
-                    }
+                    dis_pressed = event.captured_at;
+                    dis_press_pending = true;
+                    dis_long_press_sent = false;
+                    show_dis_press_feedback();
+                    dis_feedback_shown = sensors_active;
                 }
                 else
                 {
@@ -400,49 +418,51 @@ void Button_Input_Task(void *params)
                             xQueueSend(buzzerQueue, &(int){BUZZER_BUTTON_PRESS}, 0);
                             ESP_LOGI(TAG, "Result of sending key: %i", result);
                         }
-                        else if (event.pinNumber == BUTTON_INPUT_GPIO_TYPE_DIS)
-                        {
-                            dis_pressed = event.captured_at;
-                            dis_press_pending = true;
-                            dis_long_press_sent = false;
-                            show_dis_press_feedback();
-                            dis_feedback_shown = sensors_active;
-                        }
                     }
                     else
                     {
-                        if (event.pinNumber == BUTTON_INPUT_GPIO_TYPE_DIS)
-                        {
-                            dis_pressed = event.captured_at;
-                            dis_press_pending = true;
-                            dis_long_press_sent = false;
-                            dis_feedback_shown = false;
-                        }
-                        else
-                        {
-                            ESP_LOGI(TAG, "Sensors are not active");
-                        }
+                        ESP_LOGI(TAG, "Sensors are not active");
                     }
                 }
             }
         }
 
         TickType_t now = xTaskGetTickCount();
+        const bool reset_held = gpio_get_level(BUTTON_INPUT_GPIO_TYPE_RESET) == 0;
+        const bool dis_held = gpio_get_level(BUTTON_INPUT_GPIO_TYPE_DIS) == 0;
+        const bool countdown_pending = reset_held && reset_press_pending;
 
-        if (gpio_get_level(BUTTON_INPUT_GPIO_TYPE_RESET) == 0 && (TickType_t)(now - reset_pressed) > pdMS_TO_TICKS(1000) && countdown_sent == 0)
+        if (!dis_held)
         {
-            countdown_sent = 1;
-            reset_ignore_until_release = true;
-            SevenSegmentDisplay toSend;
-            toSend.type = SEVEN_SEGMENT_COUNTDOWN;
-            toSend.time = 60 * 7 * 1000;
-            xQueueSend(sevenSegmentQueue, &toSend, 0);
-            timepanel_send_parcours_timer(60 * 7 * 1000);
-            reset_pressed = now;
-            ESP_LOGI(TAG, "Countdown started");
+            dis_ignore_until_release = false;
         }
 
-        if (gpio_get_level(BUTTON_INPUT_GPIO_TYPE_DIS) == 0 && dis_press_pending && !dis_long_press_sent && (TickType_t)(now - dis_pressed) > pdMS_TO_TICKS(1500))
+        if (reset_press_pending && !reset_held &&
+            (TickType_t)(now - reset_released) >= reset_release_debounce)
+        {
+            reset_press_pending = false;
+            queue_reset_button_command(TIMER_RESET);
+        }
+        else if (countdown_pending && (TickType_t)(now - reset_pressed) > pdMS_TO_TICKS(1000))
+        {
+            reset_press_pending = false;
+            if (dis_held)
+            {
+                dis_ignore_until_release = true;
+                dis_press_pending = false;
+                if (dis_feedback_shown)
+                {
+                    revert_dis_press_feedback();
+                    dis_feedback_shown = false;
+                }
+            }
+
+            queue_reset_button_command(dis_held ? TIMER_START_HELPER_PAUSE : TIMER_START_PARCOURS);
+        }
+
+        // A pending Reset hold can consume DIS as the Helferpause shortcut.
+        if (!countdown_pending && dis_held && dis_press_pending && !dis_long_press_sent &&
+            (TickType_t)(now - dis_pressed) > pdMS_TO_TICKS(1500))
         {
             dis_long_press_sent = true;
             if (dis_feedback_shown)

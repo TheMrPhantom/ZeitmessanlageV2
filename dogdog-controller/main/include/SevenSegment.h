@@ -32,6 +32,7 @@ typedef struct SevenSegmentDisplay
     size_t bytes_received;
     size_t total_size;
     bool ota_ui_override;
+    bool helper_pause;         // Used for SEVEN_SEGMENT_COUNTDOWN
     TimepanelCompetitorPayload competitor;
 } SevenSegmentDisplay;
 
@@ -79,7 +80,6 @@ void remove_vorlaeufig();
 
 /* End of Adaption */
 
-void resetCountdown();
 void reset_btn_event_cb(lv_event_t *e);
 
 #define SEVEN_SEGMENT_SET_TIME 0

@@ -19,7 +19,7 @@ void timepanel_send_refusal(uint16_t refusals);
 void timepanel_send_fault_increment(void);
 void timepanel_send_refusal_increment(void);
 void timepanel_send_dis(void);
-void timepanel_send_parcours_timer(uint32_t duration_ms);
+void timepanel_send_parcours_timer(uint32_t duration_ms, bool helper_pause);
 void timepanel_set_parcours_timer_active(bool active);
 bool timepanel_is_parcours_timer_active(void);
 

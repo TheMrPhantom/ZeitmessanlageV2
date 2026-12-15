@@ -247,6 +247,7 @@ Run-Test 'controller-button-queue-keeps-both-edge-fields' (@($common, $types, $d
 
 $buttonState = [regex]::Match($buttonSource, '(?s)typedef struct\s*\{\s*bool pressed;.*?} button_input_state_t;').Value
 $buttonDefines = [regex]::Matches($displayHeader, '(?m)^#define SEVEN_SEGMENT_[^\r\n]+') | ForEach-Object { $_.Value }
+$buttonTimerDefines = [regex]::Matches($timerHeader, '(?m)^#define TIMER_[^\r\n]+') | ForEach-Object { $_.Value }
 $buttonTaskMock = @'
 #undef ESP_LOGI
 #define ESP_LOGI(tag, ...) mock_log(__VA_ARGS__)
@@ -267,7 +268,6 @@ static void mock_log(const char *format, ...) { (void)format; }
 #define BUTTON_GLOW_GPIO_TYPE_REFUSAL 48
 #define BUTTON_GLOW_GPIO_TYPE_RESET 41
 #define BUZZER_BUTTON_PRESS 6
-#define TIMER_RESTART_LAST_TRIGGER 1
 #define HID_KEY_D 7
 #define HID_KEY_N 17
 #define HID_KEY_S 22
@@ -284,6 +284,7 @@ static char *pc_programm;
 static bool sensors_active = true, mock_running;
 static int mock_mode, mock_idle, mock_index, mock_count, mock_keys[32];
 static int mock_resets, mock_restarts, mock_countdowns;
+static bool mock_helper_pause;
 static int mock_levels[50];
 static TickType_t mock_tick;
 static sensor_interrupt_t mock_events[8];
@@ -296,7 +297,6 @@ BaseType_t sendKey(uint8_t key) { ++mock_keys[key]; return pdTRUE; }
 void timepanel_send_dis(void) {}
 void timepanel_send_fault_increment(void) {}
 void timepanel_send_refusal_increment(void) {}
-void timepanel_send_parcours_timer(uint32_t time) { (void)time; }
 DogDogPacket *create_dogdog_packet_from_request_final_time_information(int id) { (void)id; return NULL; }
 BaseType_t send_dogdog_packet(DogDogPacket *packet) { (void)packet; return pdTRUE; }
 int printf(const char *format, ...) { (void)format; return 0; }
@@ -307,10 +307,14 @@ int strcmp(const char *left, const char *right) {
 BaseType_t xQueueSend(QueueHandle_t queue, const void *item, TickType_t wait) {
     (void)wait;
     if (queue == resetQueue) {
-        if (*(const int *)item == TIMER_RESTART_LAST_TRIGGER) ++mock_restarts;
-        else ++mock_resets;
+        const int command = *(const int *)item;
+        if (command == TIMER_RESTART_LAST_TRIGGER) ++mock_restarts;
+        if (command == TIMER_RESET) ++mock_resets;
+        if (command == TIMER_START_PARCOURS || command == TIMER_START_HELPER_PAUSE) {
+            ++mock_countdowns;
+            mock_helper_pause = command == TIMER_START_HELPER_PAUSE;
+        }
     }
-    if (queue == sevenSegmentQueue && ((const SevenSegmentDisplay *)item)->type == SEVEN_SEGMENT_COUNTDOWN) ++mock_countdowns;
     return pdTRUE;
 }
 BaseType_t xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait) {
@@ -324,6 +328,11 @@ BaseType_t xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait) {
             mock_tick = mock_mode == 2 ? 3500 : (mock_mode == 0 || mock_mode == 5 ? 4000 : 2300);
             if (mock_mode == 2) mock_levels[17] = 0;
             if (mock_mode == 4 || mock_mode == 5) mock_levels[18] = 0;
+            if (mock_mode >= 6) {
+                mock_tick = mock_mode == 7 ? 3600 : 3200;
+                mock_levels[17] = 0;
+                mock_levels[18] = mock_mode == 8;
+            }
         }
         *(sensor_interrupt_t *)item = mock_events[mock_index++];
         return pdTRUE;
@@ -337,8 +346,31 @@ BaseType_t xQueueReceive(QueueHandle_t queue, void *item, TickType_t wait) {
         *(sensor_interrupt_t *)item = (sensor_interrupt_t){17, GPIO_INTR_NEGEDGE, 4000};
         return pdTRUE;
     }
+    if (mock_mode == 2 && mock_idle == 3) {
+        mock_tick = 4150;
+        return pdFALSE;
+    }
     if ((mock_mode == 4 || mock_mode == 5) && mock_idle++ == 0) {
         mock_levels[18] = 1; mock_tick = mock_mode == 5 ? 4100 : 2400; return pdFALSE;
+    }
+    if (mock_mode >= 6 && mock_idle++ == 0) {
+        mock_tick = 4800;
+        return pdFALSE;
+    }
+    if (mock_mode >= 6 && mock_idle == 2) {
+        mock_levels[17] = mock_levels[18] = 1;
+        mock_tick = 5000;
+        if (mock_mode == 9) {
+            mock_events[mock_count++] = (sensor_interrupt_t){17, GPIO_INTR_POSEDGE, 4989};
+            mock_events[mock_count++] = (sensor_interrupt_t){18, GPIO_INTR_POSEDGE, 4989};
+            mock_events[mock_count++] = (sensor_interrupt_t){17, GPIO_INTR_NEGEDGE, 4991};
+            mock_events[mock_count++] = (sensor_interrupt_t){18, GPIO_INTR_NEGEDGE, 4991};
+            mock_events[mock_count++] = (sensor_interrupt_t){17, GPIO_INTR_POSEDGE, 4993};
+            mock_events[mock_count++] = (sensor_interrupt_t){18, GPIO_INTR_POSEDGE, 4993};
+            *(sensor_interrupt_t *)item = mock_events[mock_index++];
+            return pdTRUE;
+        }
+        return pdFALSE;
     }
     mock_running = false;
     return pdFALSE;
@@ -347,6 +379,7 @@ static void reset_buttons(int mode) {
     mock_mode = mode; mock_tick = 1000; mock_idle = mock_index = 0;
     mock_running = true; sensors_active = true;
     mock_resets = mock_restarts = mock_countdowns = 0;
+    mock_helper_pause = false;
     memset(mock_keys, 0, sizeof(mock_keys));
     for (int i = 0; i < 50; ++i) mock_levels[i] = 1;
     mock_count = 1;
@@ -367,9 +400,24 @@ static void reset_buttons(int mode) {
         mock_events[1] = (sensor_interrupt_t){18, GPIO_INTR_POSEDGE, 2001};
         mock_events[2] = (sensor_interrupt_t){18, GPIO_INTR_NEGEDGE, 2002};
     }
+    if (mode == 6 || mode == 9) {
+        mock_count = 2;
+        mock_events[0] = (sensor_interrupt_t){17, GPIO_INTR_NEGEDGE, 2000};
+        mock_events[1] = (sensor_interrupt_t){18, GPIO_INTR_NEGEDGE, 2950};
+    }
+    if (mode == 7) {
+        mock_count = 2;
+        mock_events[1] = (sensor_interrupt_t){17, GPIO_INTR_NEGEDGE, 3100};
+    }
+    if (mode == 8) {
+        mock_count = 3;
+        mock_events[0] = (sensor_interrupt_t){17, GPIO_INTR_NEGEDGE, 2000};
+        mock_events[1] = (sensor_interrupt_t){18, GPIO_INTR_NEGEDGE, 2200};
+        mock_events[2] = (sensor_interrupt_t){18, GPIO_INTR_POSEDGE, 2250};
+    }
 }
 '@
-$buttonTaskCode = foreach ($name in @('accept_button_transition', 'show_dis_press_feedback', 'confirm_dis_press_feedback', 'revert_dis_press_feedback', 'send_dis_key_to_pc', 'Button_Input_Task')) {
+$buttonTaskCode = foreach ($name in @('accept_button_transition', 'show_dis_press_feedback', 'confirm_dis_press_feedback', 'revert_dis_press_feedback', 'send_dis_key_to_pc', 'queue_reset_button_command', 'Button_Input_Task')) {
     (Read-Function $buttonSource $name).Replace('while (true)', 'while (mock_running)')
 }
 $buttonRecoveryChecks = @'
@@ -382,7 +430,7 @@ int test_main(void) {
     if (mock_keys[HID_KEY_D] != 1 || mock_restarts) return 2;
     // A missed reset release must rearm the button after a countdown hold.
     reset_buttons(2); Button_Input_Task(NULL);
-    if (mock_resets != 2 || mock_countdowns != 1) return 3;
+    if (mock_resets != 1 || mock_countdowns != 1 || mock_helper_pause) return 3;
     // Simultaneous independent buttons must not suppress one another.
     reset_buttons(3); Button_Input_Task(NULL);
     if (mock_keys[HID_KEY_F] != 1 || mock_keys[HID_KEY_R] != 1) return 4;
@@ -392,6 +440,20 @@ int test_main(void) {
     // Captured contact bounce at the start of a hold cannot trigger short DIS.
     reset_buttons(5); Button_Input_Task(NULL);
     if (mock_keys[HID_KEY_D] || mock_restarts != 1) return 8;
+    // Holding DIS at the Reset threshold consumes that press in either order.
+    for (int mode = 6; mode <= 7; ++mode) {
+        reset_buttons(mode); Button_Input_Task(NULL);
+        if (mock_countdowns != 1 || mock_resets || !mock_helper_pause ||
+            mock_keys[HID_KEY_D] || mock_restarts) return 9;
+    }
+    // DIS released before the threshold still counts as a separate short press.
+    reset_buttons(8); Button_Input_Task(NULL);
+    if (mock_keys[HID_KEY_D] != 1 || mock_restarts || mock_resets ||
+        mock_countdowns != 1 || mock_helper_pause) return 10;
+    // Contact bounce on either button's release cannot cancel the Helferpause.
+    reset_buttons(9); Button_Input_Task(NULL);
+    if (mock_resets || mock_countdowns != 1 || !mock_helper_pause ||
+        mock_keys[HID_KEY_D] || mock_restarts) return 11;
     // Capture-time ordering and debounce survive tick rollover.
     button_input_state_t state = {.last_press = UINT32_MAX - 200, .observed_at = UINT32_MAX - 100};
     sensor_interrupt_t event = {18, GPIO_INTR_NEGEDGE, 150};
@@ -401,4 +463,4 @@ int test_main(void) {
     return 0;
 }
 '@
-Run-Test 'controller-button-queued-presses-and-release-recovery' (@($common, $types, $displayType, $buttonType, $buttonState, ($buttonDefines -join "`n"), $buttonTaskMock, ($buttonTaskCode -join "`n"), $buttonRecoveryChecks) -join "`n")
+Run-Test 'controller-button-queued-presses-and-release-recovery' (@($common, $types, $displayType, $buttonType, $buttonState, ($buttonDefines -join "`n"), ($buttonTimerDefines -join "`n"), $buttonTaskMock, ($buttonTaskCode -join "`n"), $buttonRecoveryChecks) -join "`n")

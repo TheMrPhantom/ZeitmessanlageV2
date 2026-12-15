@@ -103,6 +103,51 @@ function checkScraper(html) {
       '</table></form>');
     equal(fields(parseCurrentStarter()), ["104", "Teste", "TEST", "DemoDogE"]);
   });
+  check("overview sends the first incomplete run and the last completed run's judge", () => {
+    load(`<table class="turniertag wm-tournament-class-order">
+      <tr class="akt wm-tournament-row-completed" data-parcours-id="201">
+        <td class="wm-tournament-col-class">VDH A0 Small</td>
+        <td class="wm-tournament-col-judge">Bea Weber</td>
+      </tr>
+      <tr class="akt wm-tournament-row-completed" data-parcours-id="202">
+        <td class="wm-tournament-col-class">VDH A0 Medium</td>
+        <td class="wm-tournament-col-judge">Anna Müller</td>
+      </tr>
+      <tr class="wm-tournament-row-empty" data-parcours-id="203">
+        <td class="wm-tournament-col-class">VDH A0 Intermediate</td>
+        <td class="wm-tournament-col-judge">Bea Weber</td>
+      </tr>
+      <tr class="wm-tournament-row-incomplete" data-parcours-id="204">
+        <td class="wm-tournament-col-class"><i>  VDH A0  2. Lauf Small  </i></td>
+        <td class="wm-tournament-col-judge">Clara Schulz</td>
+      </tr>
+      <tr class="wm-tournament-row-incomplete" data-parcours-id="205">
+        <td class="wm-tournament-col-class">VDH A0 2. Lauf Medium</td>
+      </tr>
+    </table>`);
+
+    const before = messages.length;
+    sendCurrentStarter();
+    sendCurrentStarter();
+    equal(messages.length, before + 1);
+    equal(messages.at(-1).payload.starterName, "VDH A0 2. Lauf Small");
+    equal(fields(messages.at(-1).payload), ["204", "VDH A0 2. Lauf", "Small", "Richter: Anna Müller"]);
+  });
+  check("overview uses the next run's judge when the previous judge is blank", () => {
+    document.querySelector('[data-parcours-id="202"] .wm-tournament-col-judge').textContent = " ";
+    equal(fields(parseCurrentStarter()), ["204", "VDH A0 2. Lauf", "Small", "Richter: Clara Schulz"]);
+    document.querySelector('[data-parcours-id="204"] .wm-tournament-col-judge').textContent = " ";
+    equal(fields(parseCurrentStarter()), ["204", "VDH A0 2. Lauf", "Small", "Richter:"]);
+  });
+  check("overview without incomplete runs does not send a completed or empty run", () => {
+    for (const row of document.querySelectorAll(".wm-tournament-row-incomplete")) {
+      row.classList.replace("wm-tournament-row-incomplete", "wm-tournament-row-completed");
+    }
+    const before = messages.length;
+    equal(parseCurrentStarter(), null);
+    sendCurrentStarter();
+    equal(messages.length, before);
+  });
 
   // Allow the real MutationObserver to deliver the preceding DOM changes.
   return Promise.resolve().then(() => {
@@ -159,7 +204,7 @@ test("webmelden scraper browser regressions", { skip: !browser && "Set CHROME_PA
     const output = stdout.match(/<pre id="scraper-test-results">(.*?)<\/pre>/s);
     assert.ok(output, `Browser did not produce test results: ${stderr}\n${stdout.slice(-2000)}`);
     const results = JSON.parse(output[1].replaceAll("&quot;", '"').replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"));
-    assert.equal(results.length, 9, JSON.stringify(results));
+    assert.equal(results.length, 12, JSON.stringify(results));
     for (const result of results) {
       await t.test(result.name, () => assert.equal(result.error, undefined));
     }

@@ -327,16 +327,25 @@ void timepanel_send_dis(void)
     timepanel_send_message(TIMEPANEL_COMMAND_DIS, NULL, 0);
 }
 
-void timepanel_send_parcours_timer(uint32_t duration_ms)
+void timepanel_send_parcours_timer(uint32_t duration_ms, bool helper_pause)
 {
+    xSemaphoreTake(s_competitor_mutex, portMAX_DELAY);
+    s_faults = 0;
+    s_refusals = 0;
     timepanel_set_parcours_timer_active(true);
 
-    TimepanelU32Payload payload = {
-        .value = duration_ms,
+    const TimepanelCountdownPayload payload = {
+        .duration_ms = duration_ms,
+        .flags = TIMEPANEL_COUNTDOWN_FLAG_HELPER_PAUSE,
+        .red = (uint8_t)(TIMEPANEL_HELPER_PAUSE_COLOR >> 16),
+        .green = (uint8_t)(TIMEPANEL_HELPER_PAUSE_COLOR >> 8),
+        .blue = (uint8_t)TIMEPANEL_HELPER_PAUSE_COLOR,
     };
     timepanel_send_message(TIMEPANEL_COMMAND_PARCOURS,
                            (const uint8_t *)&payload,
-                           sizeof(payload));
+                           helper_pause ? sizeof(payload) : sizeof(payload.duration_ms));
+    queue_competitor_display();
+    xSemaphoreGive(s_competitor_mutex);
 }
 
 void timepanel_set_parcours_timer_active(bool active)

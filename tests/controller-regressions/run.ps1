@@ -11,6 +11,7 @@ $controller = Get-Content -Raw (Join-Path $repoRoot 'dogdog-controller/main/src/
 $display = Get-Content -Raw (Join-Path $repoRoot 'dogdog-controller/main/src/SevenSegment.c')
 $header = Get-Content -Raw (Join-Path $repoRoot 'components/lora-network/include/LoraNetwork.h')
 $displayHeader = Get-Content -Raw (Join-Path $repoRoot 'dogdog-controller/main/include/SevenSegment.h')
+$timepanelProtocol = Get-Content -Raw (Join-Path $repoRoot 'components/timepanel-protocol/include/TimepanelProtocol.h')
 $types = [regex]::Match($header, '(?s)// Packet Header.*?(?=typedef struct timeval)').Value
 $displayType = [regex]::Match($displayHeader, '(?s)typedef struct SevenSegmentDisplay.*?} SevenSegmentDisplay;').Value
 $common = @'
@@ -69,6 +70,7 @@ static void reset_heap(void) {
     allocation_count = allocation_fail_at = free_count = heap_errors = 0;
 }
 '@
+$common += "`n$timepanelProtocol"
 function Read-Function([string]$source, [string]$name) {
     $code = [regex]::Match($source, "(?ms)^(?:static )?[^\r\n]+\b$name\([^\r\n]*\)\r?\n\{.*?^\}").Value
     if (-not $code) { throw "Production function $name not found" }
@@ -283,6 +285,7 @@ typedef struct { int64_t tv_sec; int64_t tv_usec; } timeval_t;
 #define IS_SIMPLE_AGILITY_MODE 0
 #define BUZZER_TRIGGER 1
 #define BUTTON_GLOW_GPIO_TYPE_RESET 1
+#define CONFIG_HELPER_PAUSE_SECONDS 90
 static QueueHandle_t sevenSegmentQueue = (void *)1, resetQueue = (void *)2;
 static QueueHandle_t triggerQueue = (void *)3, timeQueue = (void *)4;
 static QueueHandle_t buzzerQueue = (void *)5, buttonQueue = (void *)6;
@@ -290,6 +293,10 @@ static QueueSetHandle_t triggerAndResetQueue = (void *)7;
 static char *pc_programm = "ths";
 static bool isDis, sensors_active;
 static int mock_event_count, mock_command, mock_history_count, mock_temp_count;
+static int mock_panel_resets, mock_panel_countdowns, mock_display_countdowns;
+static uint32_t mock_panel_duration_ms;
+static int64_t mock_display_duration_ms;
+static bool mock_panel_helper_pause, mock_display_helper_pause;
 static QueueHandle_t mock_selected;
 static TimerTrigger mock_trigger;
 static int64_t mock_wall_us, mock_monotonic_us, mock_display_ms, mock_time_value;
@@ -314,13 +321,23 @@ BaseType_t xQueueSend(QueueHandle_t queue, const void *item, TickType_t wait) {
         if (display->type == SEVEN_SEGMENT_SET_TIME) mock_display_ms = display->time;
         if (display->type == SEVEN_SEGMENT_TEMP_TIME) { ++mock_temp_count; mock_display_ms = display->time; }
         if (display->type == SEVEN_SEGMENT_STORE_TO_HISTORY) { ++mock_history_count; mock_display_ms = display->time; }
+        if (display->type == SEVEN_SEGMENT_COUNTDOWN) {
+            ++mock_display_countdowns;
+            mock_display_duration_ms = display->time;
+            mock_display_helper_pause = display->helper_pause;
+        }
     }
     return 1;
 }
 void horn_timer_broadcast_elapsed_us(int64_t time) { (void)time; }
 void timepanel_send_start(int64_t time) { (void)time; }
 void horn_timer_broadcast_reset(void) {}
-void timepanel_send_reset(void) {}
+void timepanel_send_reset(void) { ++mock_panel_resets; }
+void timepanel_send_parcours_timer(uint32_t duration_ms, bool helper_pause) {
+    ++mock_panel_countdowns;
+    mock_panel_duration_ms = duration_ms;
+    mock_panel_helper_pause = helper_pause;
+}
 void timepanel_send_dis(void) {}
 void increaseKey(const char *key) { (void)key; }
 int printf(const char *format, ...) { (void)format; return 0; }
@@ -364,6 +381,19 @@ int test_main(void) {
     if (mock_history_count != 1 || timerIsRunning || mock_display_ms) return 9;
     mock_command = TIMER_RESTART_LAST_TRIGGER; event(resetQueue);
     if (!timerIsRunning || running_elapsed_us() != 400000 || mock_time_value != -1) return 10;
+    // Both countdowns reset the local run and send the countdown command to the panel.
+    mock_command = TIMER_START_HELPER_PAUSE; event(resetQueue);
+    if (timerTime || timerIsRunning || mock_time_value != -2 || mock_panel_resets != 1 ||
+        mock_panel_countdowns != 1 || mock_display_countdowns != 1 ||
+        mock_panel_duration_ms != 90000 || mock_display_duration_ms != 90000 ||
+        !mock_panel_helper_pause || !mock_display_helper_pause) return 12;
+    // A separate short Reset still cancels the Helferpause on the panel.
+    mock_command = TIMER_RESET; event(resetQueue);
+    if (mock_panel_resets != 2 || mock_panel_countdowns != 1) return 13;
+    mock_command = TIMER_START_PARCOURS; event(resetQueue);
+    if (mock_panel_resets != 2 || mock_panel_countdowns != 2 || mock_display_countdowns != 2 ||
+        mock_panel_duration_ms != 420000 || mock_display_duration_ms != 420000 ||
+        mock_panel_helper_pause || mock_display_helper_pause) return 14;
     return 0;
 }
 '@
@@ -422,16 +452,24 @@ int test_main(void) {
 Run-Test 'receive-interrupt-during-startup' (@($common, $types, $pending, $initMock, $initCode, (Read-Function $network 'init_lora'), $initTests) -join "`n")
 
 $timepanelSource = Get-Content -Raw (Join-Path $repoRoot 'dogdog-controller/main/src/TimepanelClient.c')
-$timepanelProtocol = Get-Content -Raw (Join-Path $repoRoot 'components/timepanel-protocol/include/TimepanelProtocol.h')
 $timepanelMock = @'
 static uint16_t s_faults, s_refusals;
 static volatile bool s_parcours_timer_active;
+static SemaphoreHandle_t s_competitor_mutex;
 static unsigned mock_packet_count;
 static uint8_t mock_command;
 static uint32_t mock_value;
+static size_t mock_payload_length;
+static TimepanelCountdownPayload mock_countdown;
+static BaseType_t xSemaphoreTake(SemaphoreHandle_t mutex, TickType_t wait) {
+    (void)mutex; (void)wait; return pdTRUE;
+}
+static BaseType_t xSemaphoreGive(SemaphoreHandle_t mutex) { (void)mutex; return pdTRUE; }
+static void queue_competitor_display(void) {}
 static void timepanel_send_message(uint8_t command, const uint8_t *payload, size_t length) {
     ++mock_packet_count;
     mock_command = command;
+    mock_payload_length = length;
     mock_value = 0;
     if (length == sizeof(TimepanelU16Payload)) {
         TimepanelU16Payload value;
@@ -441,10 +479,12 @@ static void timepanel_send_message(uint8_t command, const uint8_t *payload, size
         TimepanelU32Payload value;
         memcpy(&value, payload, sizeof(value));
         mock_value = value.value;
+    } else if (length == sizeof(TimepanelCountdownPayload)) {
+        memcpy(&mock_countdown, payload, sizeof(mock_countdown));
     }
 }
 '@
-$timepanelCode = foreach ($name in @('timepanel_send_start', 'timepanel_send_stop', 'timepanel_send_fault', 'timepanel_send_refusal', 'timepanel_send_fault_increment', 'timepanel_send_refusal_increment')) {
+$timepanelCode = foreach ($name in @('timepanel_send_start', 'timepanel_send_stop', 'timepanel_send_fault', 'timepanel_send_refusal', 'timepanel_send_fault_increment', 'timepanel_send_refusal_increment', 'timepanel_set_parcours_timer_active', 'timepanel_send_parcours_timer')) {
     Read-Function $timepanelSource $name
 }
 $timepanelTests = @'
@@ -487,10 +527,19 @@ int test_main(void) {
     if (mock_value != 1) return 14;
     timepanel_send_refusal_increment();
     if (mock_value != 1) return 15;
+    timepanel_send_parcours_timer(420000, false);
+    if (mock_command != TIMEPANEL_COMMAND_PARCOURS || mock_payload_length != 4 ||
+        mock_value != 420000 || !s_parcours_timer_active) return 16;
+    timepanel_send_parcours_timer(90000, true);
+    if (mock_command != TIMEPANEL_COMMAND_PARCOURS || mock_payload_length != 8 ||
+        mock_countdown.duration_ms != 90000 ||
+        mock_countdown.flags != TIMEPANEL_COUNTDOWN_FLAG_HELPER_PAUSE ||
+        mock_countdown.red != 0xa8 || mock_countdown.green != 0x55 ||
+        mock_countdown.blue != 0xf7) return 17;
     return 0;
 }
 '@
-Run-Test 'timepanel-scores-reset-on-start' (@($common, $timepanelProtocol, $timepanelMock, ($timepanelCode -join "`n"), $timepanelTests) -join "`n")
+Run-Test 'timepanel-scores-and-countdown-packets' (@($common, $timepanelMock, ($timepanelCode -join "`n"), $timepanelTests) -join "`n")
 
 # Feed the real serial task a burst while it is waiting for input. Without an
 # interrupt-backed RX buffer, only the first 128 UART FIFO bytes survive.

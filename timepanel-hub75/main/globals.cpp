@@ -18,7 +18,7 @@ std::atomic<int> g_screen_mode{static_cast<int>(ScreenMode::StartupSplash)};
 std::atomic<int64_t> g_screen_started_us{0};
 std::atomic<int64_t> g_last_activity_us{0};
 std::atomic<int64_t> g_power_status_icon_until_us{0};
-std::atomic<int64_t> g_parcours_duration_ms{TIMER_SECONDS * 1000LL};
+std::atomic<TimepanelCountdownPayload> g_parcours_countdown{DEFAULT_PARCOURS_COUNTDOWN};
 std::atomic_bool g_frizzles_reset_requested{true};
 std::atomic<uint32_t> g_runner_revision{0};
 

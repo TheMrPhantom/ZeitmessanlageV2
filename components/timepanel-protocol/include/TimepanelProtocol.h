@@ -19,6 +19,9 @@
 #define TIMEPANEL_COMMAND_DIS 0x07
 #define TIMEPANEL_COMMAND_PARCOURS 0x08
 
+#define TIMEPANEL_COUNTDOWN_FLAG_HELPER_PAUSE 0x01u
+#define TIMEPANEL_HELPER_PAUSE_COLOR 0xa855f7u
+
 #define TIMEPANEL_CONTROL_MESSAGE_LEN 2
 #define TIMEPANEL_FRAME_HEADER_LEN 24
 #define TIMEPANEL_NAME_FIELD_LEN 32
@@ -43,5 +46,15 @@ typedef struct __attribute__((packed)) TimepanelU32Payload
 {
     uint32_t value;
 } TimepanelU32Payload;
+
+// Parcours commands without additional settings carry only duration_ms.
+typedef struct __attribute__((packed)) TimepanelCountdownPayload
+{
+    uint32_t duration_ms;
+    uint8_t flags;
+    uint8_t red;
+    uint8_t green;
+    uint8_t blue;
+} TimepanelCountdownPayload;
 
 #endif

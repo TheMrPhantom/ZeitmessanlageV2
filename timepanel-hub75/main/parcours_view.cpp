@@ -1,5 +1,26 @@
 #include "timepanel_common.h"
 
+static bool is_helper_pause(const TimepanelCountdownPayload &countdown)
+{
+    return (countdown.flags & TIMEPANEL_COUNTDOWN_FLAG_HELPER_PAUSE) != 0;
+}
+
+static const char *countdown_start_text(const TimepanelCountdownPayload &countdown)
+{
+    return is_helper_pause(countdown) ? "Helferpause" : START_TEXT;
+}
+
+static uint32_t countdown_color(const TimepanelCountdownPayload &countdown)
+{
+    return rgb_to_hex({countdown.red, countdown.green, countdown.blue});
+}
+
+static uint32_t countdown_highlight_color(uint32_t color)
+{
+    return color == START_BLUE ? START_BLUE_LIGHT :
+        rgb_to_hex(blend_rgb(make_rgb(color), make_rgb(0xffffff), 1, 3));
+}
+
 uint8_t saturating_add(uint8_t left, uint8_t right)
 {
     const int sum = static_cast<int>(left) + static_cast<int>(right);
@@ -43,8 +64,11 @@ uint8_t beat_sin8(int64_t elapsed_ms, float beats_per_minute, float phase)
         beat_sin_coord(elapsed_ms, beats_per_minute, 0, 255, phase));
 }
 
-RgbPixel frizzles_palette(uint8_t index)
+RgbPixel frizzles_palette(uint8_t index, uint32_t color)
 {
+    if (color != START_BLUE) {
+        return blend_rgb(make_rgb(color), make_rgb(0xffffff), index, 510);
+    }
     if (index < 85) {
         return blend_rgb(make_rgb(0x083dff),
                          make_rgb(0x00d8ff),
@@ -161,7 +185,7 @@ void blur_frizzles_background()
     g_frizzles_buffer = g_frizzles_blur_buffer;
 }
 
-void update_frizzles_background(int64_t elapsed_ms)
+void update_frizzles_background(int64_t elapsed_ms, uint32_t color)
 {
     if (g_frizzles_reset_requested.exchange(false, std::memory_order_acq_rel)) {
         reset_frizzles_background();
@@ -183,15 +207,15 @@ void update_frizzles_background(int64_t elapsed_ms)
                                      phase * 1.37f);
         const uint8_t palette_index =
             beat_sin8(elapsed_ms, 12.0f, phase * 0.7f);
-        add_frizzles_spark(x, y, frizzles_palette(palette_index));
+        add_frizzles_spark(x, y, frizzles_palette(palette_index, color));
     }
 
     blur_frizzles_background();
 }
 
-void draw_frizzles_background(int64_t elapsed_ms, int red_mix)
+void draw_frizzles_background(int64_t elapsed_ms, uint32_t color, int red_mix)
 {
-    update_frizzles_background(elapsed_ms);
+    update_frizzles_background(elapsed_ms, color);
 
     for (int y = 0; y < FRIZZLES_HEIGHT; ++y) {
         for (int x = 0; x < DISPLAY_WIDTH; ++x) {
@@ -230,7 +254,10 @@ void draw_status_message(lv_layer_t *layer,
 void render_parcours_intro(lv_layer_t *layer, int64_t elapsed_ms)
 {
     (void)elapsed_ms;
-    draw_status_message(layer, START_TEXT, START_BLUE, START_BLUE_LIGHT);
+    const auto countdown = g_parcours_countdown.load(std::memory_order_acquire);
+    const uint32_t color = countdown_color(countdown);
+    draw_status_message(layer, countdown_start_text(countdown), color,
+                        countdown_highlight_color(color));
 }
 
 
@@ -244,20 +271,24 @@ void format_timer_text(char *buffer, size_t buffer_size, int remaining_seconds)
 
 void render_parcours_start_whoosh(lv_layer_t *layer, int64_t elapsed_ms)
 {
+    const auto countdown = g_parcours_countdown.load(std::memory_order_acquire);
+    const uint32_t color = countdown_color(countdown);
+    const uint32_t highlight = countdown_highlight_color(color);
+    const char *start_text = countdown_start_text(countdown);
     const int progress =
         static_cast<int>(std::clamp<int64_t>(
             elapsed_ms * 1000 / START_WHOOSH_DURATION_MS, 0, 1000));
     const int eased = ease_out_cubic_per_mille(progress);
 
-    const lv_font_t *font = status_font_for_text(START_TEXT);
-    const lv_point_t source_size = measure_text(START_TEXT, font);
+    const lv_font_t *font = status_font_for_text(start_text);
+    const lv_point_t source_size = measure_text(start_text, font);
     const int source_x = (DISPLAY_WIDTH - source_size.x) / 2;
     const int source_y = (DISPLAY_HEIGHT - source_size.y) / 2;
     const int source_mid_y = source_y + source_size.y / 2;
 
     char timer_text[16]{};
     const int duration_seconds = static_cast<int>(
-        std::max<int64_t>(1, g_parcours_duration_ms.load(std::memory_order_acquire) / 1000));
+        std::max<uint32_t>(1, countdown.duration_ms / 1000));
     format_timer_text(timer_text, sizeof(timer_text), duration_seconds);
     const int scale = DISPLAY_WIDTH >= 240 ? 3 : 2;
     const int counter_width = pixel_text_width(timer_text, scale);
@@ -270,9 +301,9 @@ void render_parcours_start_whoosh(lv_layer_t *layer, int64_t elapsed_ms)
         draw_canvas_label(layer,
                           source_x,
                           source_y,
-                          START_TEXT,
+                          start_text,
                           font,
-                          blend_hex(0x061426, START_BLUE_LIGHT, text_fade, 1000));
+                          blend_hex(0x061426, highlight, text_fade, 1000));
     }
 
     const int wipe_width = 54;
@@ -284,14 +315,14 @@ void render_parcours_start_whoosh(lv_layer_t *layer, int64_t elapsed_ms)
         const int tail = wipe_x - 48 - streak * 7;
         const int head = wipe_x - streak * 3;
         const int y = sweep_y + streak - 3;
-        const lv_color_t color =
-            blend_hex(START_BLUE_LIGHT, START_BLUE, streak * 115, 1000);
+        const lv_color_t streak_color =
+            blend_hex(highlight, color, streak * 115, 1000);
         canvas_rect(layer,
                     tail,
                     y,
                     head - tail,
                     streak == 2 ? 2 : 1,
-                    color,
+                    streak_color,
                     static_cast<lv_opa_t>(std::clamp(230 - streak * 28, 55, 230)));
     }
     canvas_rect(layer,
@@ -299,7 +330,7 @@ void render_parcours_start_whoosh(lv_layer_t *layer, int64_t elapsed_ms)
                 sweep_y - 4,
                 3,
                 9,
-                lv_color_hex(0xbff8ff),
+                lv_color_hex(color == START_BLUE ? 0xbff8ff : highlight),
                 static_cast<lv_opa_t>(190));
 
     const int counter_progress = std::clamp((progress - 520) * 1000 / 480, 0, 1000);
@@ -309,28 +340,24 @@ void render_parcours_start_whoosh(lv_layer_t *layer, int64_t elapsed_ms)
                         target_y,
                         timer_text,
                         scale,
-                        blend_hex(START_BLUE, 0xffffff, counter_progress, 1000));
+                        blend_hex(color, 0xffffff, counter_progress, 1000));
         canvas_rect(layer,
                     target_x,
                     target_y + 7 * scale + 1,
                     (counter_width * counter_progress) / 1000,
                     1,
-                    lv_color_hex(START_BLUE_LIGHT),
+                    lv_color_hex(highlight),
                     static_cast<lv_opa_t>(160));
     }
 }
 
-void draw_timer_background(int64_t elapsed_ms)
-{
-    draw_frizzles_background(elapsed_ms, 0);
-}
-
 void render_parcours_timer(int64_t elapsed_ms)
 {
-    draw_timer_background(elapsed_ms);
+    const auto countdown = g_parcours_countdown.load(std::memory_order_acquire);
+    const uint32_t color = countdown_color(countdown);
+    draw_frizzles_background(elapsed_ms, color, 0);
 
-    const int64_t duration_ms =
-        std::max<int64_t>(1000, g_parcours_duration_ms.load(std::memory_order_acquire));
+    const int64_t duration_ms = countdown.duration_ms;
     const int duration_seconds =
         static_cast<int>(std::max<int64_t>(1, duration_ms / 1000));
     const int elapsed_seconds =
@@ -360,26 +387,30 @@ void render_parcours_timer(int64_t elapsed_ms)
                        bar_y,
                        progress_width,
                        PROGRESS_BAR_HEIGHT,
-                       lv_color_hex(0x1064ff));
+                       lv_color_hex(color));
     if (progress_width > 2 && progress_width < DISPLAY_WIDTH) {
         canvas_rect_direct(progress_width - 2,
                            bar_y,
                            2,
                            PROGRESS_BAR_HEIGHT,
-                           lv_color_hex(0x6ed6ff));
+                           lv_color_hex(countdown_highlight_color(color)));
     }
 }
 
 void render_parcours_whoosh(int64_t elapsed_ms)
 {
+    const auto countdown = g_parcours_countdown.load(std::memory_order_acquire);
+    const bool helper_pause = is_helper_pause(countdown);
+    const uint32_t color = countdown_color(countdown);
+    const uint32_t end_color = helper_pause ? color : END_RED;
+    const uint32_t end_highlight = helper_pause ? countdown_highlight_color(color) : END_RED_LIGHT;
     const int progress =
         static_cast<int>(std::clamp<int64_t>(
             elapsed_ms * 1000 / WHOOSH_DURATION_MS, 0, 1000));
     const int eased = ease_out_cubic_per_mille(progress);
 
-    const int64_t duration_ms =
-        std::max<int64_t>(1000, g_parcours_duration_ms.load(std::memory_order_acquire));
-    draw_frizzles_background(duration_ms + elapsed_ms, progress);
+    draw_frizzles_background(countdown.duration_ms + elapsed_ms, color,
+                             helper_pause ? 0 : progress);
 
     constexpr char done_time[] = "0:00";
     const int scale = DISPLAY_WIDTH >= 240 ? 3 : 2;
@@ -394,20 +425,20 @@ void render_parcours_whoosh(int64_t elapsed_ms)
                        bar_y,
                        DISPLAY_WIDTH,
                        PROGRESS_BAR_HEIGHT,
-                       blend_hex(0x1064ff, 0xff1515, progress, 1000));
+                       blend_hex(color, end_color, progress, 1000));
 
     const int streak_head = text_x + text_width / 2;
     for (int i = 0; i < 8; ++i) {
         const int tail_strength = 1000 - i * 105;
         const int streak_width = 18 + i * 15 + eased / 18;
         const int streak_y = 7 + (i % 4) * 4;
-        const lv_color_t color =
-            blend_hex(0x1064ff, 0xff1515, std::min(1000, progress + i * 70), 1000);
+        const lv_color_t streak_color =
+            blend_hex(color, end_color, std::min(1000, progress + i * 70), 1000);
         canvas_rect_direct(streak_head - streak_width,
                            streak_y,
                            streak_width,
                            2,
-                           color,
+                           streak_color,
                            static_cast<lv_opa_t>(
                                std::clamp(tail_strength / 5, 32, 210)));
     }
@@ -416,7 +447,7 @@ void render_parcours_whoosh(int64_t elapsed_ms)
         const int trail_x = text_x - trail * (5 + eased / 180);
         const int brightness = std::max(130, 680 - trail * 90);
         const RgbPixel trail_color =
-            scale_rgb(make_rgb(0xff1515), brightness, 1000);
+            scale_rgb(make_rgb(end_color), brightness, 1000);
         draw_pixel_text_direct(trail_x,
                                text_y,
                                done_time,
@@ -428,11 +459,17 @@ void render_parcours_whoosh(int64_t elapsed_ms)
                            text_y,
                            done_time,
                            scale,
-                           blend_hex(0xffffff, 0xff3030, progress, 1000));
+                           blend_hex(0xffffff, end_highlight, progress, 1000));
 }
 
 void render_parcours_ended(lv_layer_t *layer)
 {
-    draw_status_message(layer, ENDED_TEXT, END_RED, END_RED_LIGHT);
+    const auto countdown = g_parcours_countdown.load(std::memory_order_acquire);
+    if (is_helper_pause(countdown)) {
+        const uint32_t color = countdown_color(countdown);
+        draw_status_message(layer, "Helferpause beendet", color, countdown_highlight_color(color));
+    } else {
+        draw_status_message(layer, ENDED_TEXT, END_RED, END_RED_LIGHT);
+    }
 }
 

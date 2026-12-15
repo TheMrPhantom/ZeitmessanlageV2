@@ -82,7 +82,44 @@ function findCurrentStarterRow() {
   return document.querySelector('form[name="ergebnisform"] tr.akt') ?? document.querySelector("tr.akt");
 }
 
+function createStarter(startNumber, starterName, dogName) {
+  if (!starterName || !dogName) {
+    return null;
+  }
+
+  return {
+    source: "webmelden",
+    startNumber,
+    starterName,
+    ...splitStarterName(starterName),
+    dogName,
+    detectedAt: Date.now()
+  };
+}
+
+function parseTournamentOverview(table) {
+  const judgeColumn = ".wm-tournament-col-judge";
+  let lastCompletedJudge = "";
+
+  for (const row of table.querySelectorAll("tr[data-parcours-id]")) {
+    if (row.classList.contains("wm-tournament-row-completed")) {
+      lastCompletedJudge = textOf(row.querySelector(judgeColumn));
+    } else if (row.classList.contains("wm-tournament-row-incomplete")) {
+      const runName = textOf(row.querySelector(".wm-tournament-col-class"));
+      const judgeName = lastCompletedJudge || textOf(row.querySelector(judgeColumn));
+      return createStarter(row.dataset.parcoursId, runName, `Richter: ${judgeName}`.trimEnd());
+    }
+  }
+
+  return null;
+}
+
 function parseCurrentStarter() {
+  const overviewTable = document.querySelector("table.wm-tournament-class-order");
+  if (overviewTable) {
+    return parseTournamentOverview(overviewTable);
+  }
+
   const row = findCurrentStarterRow();
   if (!row) {
     return null;
@@ -96,21 +133,8 @@ function parseCurrentStarter() {
   const starterName = textOf(row.cells[starterIndex]);
   const dogName = cleanDogName(textOf(row.cells[dogIndex]));
   const startNumber = textOf(row.cells[startNumberIndex]);
-  const { firstName, lastName } = splitStarterName(starterName);
 
-  if (!starterName || !dogName) {
-    return null;
-  }
-
-  return {
-    source: "webmelden",
-    startNumber,
-    starterName,
-    firstName,
-    lastName,
-    dogName,
-    detectedAt: Date.now()
-  };
+  return createStarter(startNumber, starterName, dogName);
 }
 
 function starterKey(starter) {
