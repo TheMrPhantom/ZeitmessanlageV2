@@ -8,6 +8,7 @@
 #include "esp_log.h"
 #include <stdio.h>
 #include <string.h>
+#include <inttypes.h>
 #include "KeyValue.h"
 #include "Buzzer.h"
 #include "freertos/semphr.h"
@@ -42,7 +43,6 @@ static lv_obj_t *pc_programm_screen = NULL;
 static lv_obj_t *parcours_intro_screen = NULL;
 static lv_obj_t *parcours_intro_label = NULL;
 static lv_obj_t *parcours_progress_fill = NULL;
-static lv_obj_t *parcours_whoosh_band = NULL;
 static lv_obj_t *top_label = NULL;
 static lv_obj_t *bottom_label = NULL;
 static lv_obj_t *reset_button = NULL;
@@ -55,18 +55,50 @@ static lv_obj_t *end_label = NULL;
 static lv_obj_t *sensor_left = NULL;
 static lv_obj_t *sensor_right = NULL;
 static lv_obj_t *vorlaeufig = NULL;
+static lv_obj_t *competitor_info = NULL;
+static lv_obj_t *competitor_name = NULL;
+static lv_obj_t *competitor_dog = NULL;
 
 /* Font and image declarations */
 LV_FONT_DECLARE(monospace);
 LV_IMG_DECLARE(fist);
 LV_IMG_DECLARE(hand);
 
+/* Small alpha masks avoid relying on unsupported person/dog font glyphs. */
+static const uint8_t person_icon_map[] = {
+    0x00, 0x00, 0x07, 0xe0, 0x0f, 0xf0, 0x0f, 0xf0,
+    0x0f, 0xf0, 0x0f, 0xf0, 0x07, 0xe0, 0x00, 0x00,
+    0x03, 0xc0, 0x0f, 0xf0, 0x1f, 0xf8, 0x3f, 0xfc,
+    0x3f, 0xfc, 0x3f, 0xfc, 0x1f, 0xf8, 0x00, 0x00,
+};
+static const uint8_t dog_icon_map[] = {
+    0x00, 0x00, 0x00, 0x20, 0x00, 0x60, 0x00, 0xf8,
+    0x00, 0xfe, 0x40, 0xfe, 0x60, 0xf0, 0x3f, 0xf0,
+    0x1f, 0xf0, 0x1f, 0xf0, 0x1f, 0xf0, 0x1f, 0xe0,
+    0x18, 0x60, 0x18, 0x60, 0x18, 0x60, 0x00, 0x00,
+};
+static const lv_img_dsc_t person_icon = {
+    .header.cf = LV_IMG_CF_ALPHA_1BIT,
+    .header.w = 16,
+    .header.h = 16,
+    .data_size = sizeof(person_icon_map),
+    .data = person_icon_map,
+};
+static const lv_img_dsc_t dog_icon = {
+    .header.cf = LV_IMG_CF_ALPHA_1BIT,
+    .header.w = 16,
+    .header.h = 16,
+    .data_size = sizeof(dog_icon_map),
+    .data = dog_icon_map,
+};
+
 HistoryEntry history[4];
 int history_index = 0;
 bool isDis = false;
 static bool dis_preview_active = false;
 static bool dis_preview_previous_state = false;
-static long last_displayed_time_ms = 0;
+static bool g_ota_ui_override_active = false;
+static int64_t last_displayed_time_ms = 0;
 extern bool sensors_active;
 
 extern char *pc_programm;
@@ -74,7 +106,7 @@ extern int controller_id;
 extern int start_id;
 extern int stop_id;
 
-static long display_time_ms(long time_ms)
+static int64_t display_time_ms(int64_t time_ms)
 {
     if (time_ms < 0)
     {
@@ -84,15 +116,15 @@ static long display_time_ms(long time_ms)
     return time_ms - (time_ms % 10);
 }
 
-static long displayed_time_text_to_ms(const char *time_text)
+static int64_t displayed_time_text_to_ms(const char *time_text)
 {
     if (time_text == NULL)
     {
         return 0;
     }
 
-    long seconds = 0;
-    long hundredths = 0;
+    int64_t seconds = 0;
+    int64_t hundredths = 0;
     int decimal_digits = 0;
     bool after_decimal_separator = false;
 
@@ -102,6 +134,10 @@ static long displayed_time_text_to_ms(const char *time_text)
         {
             if (!after_decimal_separator)
             {
+                if (seconds > (INT64_MAX / 1000 - (*c - '0')) / 10)
+                {
+                    return INT64_MAX;
+                }
                 seconds = seconds * 10 + (*c - '0');
             }
             else if (decimal_digits < 2)
@@ -122,12 +158,16 @@ static long displayed_time_text_to_ms(const char *time_text)
         decimal_digits++;
     }
 
+    if (seconds > (INT64_MAX - hundredths * 10) / 1000)
+    {
+        return INT64_MAX;
+    }
     return seconds * 1000 + hundredths * 10;
 }
 
-static long displayed_top_label_time_ms(void)
+static int64_t displayed_top_label_time_ms(void)
 {
-    long displayed_time_ms = 0;
+    int64_t displayed_time_ms = 0;
 
     lvgl_port_lock(-1);
     char *time_text = lv_label_get_text(top_label);
@@ -172,12 +212,6 @@ static void setup_parcours_intro_screen(void)
     lv_obj_set_style_bg_opa(parcours_progress_fill, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(parcours_progress_fill, 0, 0);
 
-    parcours_whoosh_band = lv_obj_create(parcours_intro_screen);
-    lv_obj_set_size(parcours_whoosh_band, 120, LCD_V_RES);
-    lv_obj_set_style_bg_color(parcours_whoosh_band, lv_color_hex(0x1064ff), 0);
-    lv_obj_set_style_bg_opa(parcours_whoosh_band, LV_OPA_40, 0);
-    lv_obj_set_style_border_width(parcours_whoosh_band, 0, 0);
-    lv_obj_add_flag(parcours_whoosh_band, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void render_parcours_intro_frame(int elapsed_ms, int duration_ms)
@@ -195,31 +229,7 @@ static void render_parcours_intro_frame(int elapsed_ms, int duration_ms)
     {
         lv_scr_load(parcours_intro_screen);
     }
-    lv_obj_add_flag(parcours_whoosh_band, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_width(parcours_progress_fill, progress_width > 360 ? 360 : progress_width);
-    lv_refr_now(NULL);
-    lvgl_port_unlock();
-}
-
-static void render_parcours_start_whoosh_frame(int elapsed_ms, int duration_ms)
-{
-    if (duration_ms <= 0)
-    {
-        duration_ms = 1;
-    }
-
-    const int band_width = 120;
-    const int x = -band_width + ((LCD_H_RES + band_width * 2) * elapsed_ms) / duration_ms;
-
-    lvgl_port_lock(-1);
-    setup_parcours_intro_screen();
-    if (lv_scr_act() != parcours_intro_screen)
-    {
-        lv_scr_load(parcours_intro_screen);
-    }
-    lv_obj_set_width(parcours_progress_fill, 360);
-    lv_obj_clear_flag(parcours_whoosh_band, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_pos(parcours_whoosh_band, x, 0);
     lv_refr_now(NULL);
     lvgl_port_unlock();
 }
@@ -230,6 +240,25 @@ static void show_timing_screen_now(void)
     if (timing_screen != NULL && lv_scr_act() != timing_screen)
     {
         lv_scr_load(timing_screen);
+    }
+    lvgl_port_unlock();
+}
+
+static void display_competitor(const TimepanelCompetitorPayload *competitor)
+{
+    lvgl_port_lock(-1);
+    lv_label_set_text_fmt(competitor_name, "%s%s%s",
+                          competitor->first_name,
+                          competitor->first_name[0] && competitor->last_name[0] ? " " : "",
+                          competitor->last_name);
+    lv_label_set_text(competitor_dog, competitor->dog_name);
+    if (competitor->first_name[0] || competitor->last_name[0] || competitor->dog_name[0])
+    {
+        lv_obj_clear_flag(competitor_info, LV_OBJ_FLAG_HIDDEN);
+    }
+    else
+    {
+        lv_obj_add_flag(competitor_info, LV_OBJ_FLAG_HIDDEN);
     }
     lvgl_port_unlock();
 }
@@ -266,6 +295,9 @@ static bool handle_countdown_aux_message(SevenSegmentDisplay *message,
     case SEVEN_SEGMENT_NETWORK_FAULT:
         displayFault(message->startFault, message->stopFault);
         return true;
+    case SEVEN_SEGMENT_COMPETITOR:
+        display_competitor(&message->competitor);
+        return true;
     default:
         return true;
     }
@@ -274,7 +306,6 @@ static bool handle_countdown_aux_message(SevenSegmentDisplay *message,
 static bool run_parcours_controller_intro(int *countdown_duration_ms)
 {
     static const int INTRO_MS = 5000;
-    static const int START_WHOOSH_MS = 1000;
     const int intro_started_ms = (int)pdTICKS_TO_MS(xTaskGetTickCount());
 
     while ((int)pdTICKS_TO_MS(xTaskGetTickCount()) - intro_started_ms < INTRO_MS)
@@ -285,23 +316,6 @@ static bool run_parcours_controller_intro(int *countdown_duration_ms)
 
         SevenSegmentDisplay queued;
         if (xQueueReceive(sevenSegmentQueue, &queued, pdMS_TO_TICKS(50)))
-        {
-            if (!handle_countdown_aux_message(&queued, countdown_duration_ms, NULL))
-            {
-                return false;
-            }
-        }
-    }
-
-    const int whoosh_started_ms = (int)pdTICKS_TO_MS(xTaskGetTickCount());
-    while ((int)pdTICKS_TO_MS(xTaskGetTickCount()) - whoosh_started_ms < START_WHOOSH_MS)
-    {
-        const int elapsed_ms =
-            (int)pdTICKS_TO_MS(xTaskGetTickCount()) - whoosh_started_ms;
-        render_parcours_start_whoosh_frame(elapsed_ms, START_WHOOSH_MS);
-
-        SevenSegmentDisplay queued;
-        if (xQueueReceive(sevenSegmentQueue, &queued, pdMS_TO_TICKS(35)))
         {
             if (!handle_countdown_aux_message(&queued, countdown_duration_ms, NULL))
             {
@@ -325,6 +339,15 @@ void Seven_Segment_Task(void *params)
         SevenSegmentDisplay toDisplay;
         if (xQueueReceive(sevenSegmentQueue, &toDisplay, portMAX_DELAY))
         {
+            if (g_ota_ui_override_active && toDisplay.type != SEVEN_SEGMENT_OTA_STATUS)
+            {
+                if (toDisplay.type == SEVEN_SEGMENT_SENSOR_STATUS)
+                {
+                    free(toDisplay.sensorStatus.status);
+                }
+                continue;
+            }
+
             switch (toDisplay.type)
             {
             case SEVEN_SEGMENT_NETWORK_FAULT:
@@ -333,6 +356,10 @@ void Seven_Segment_Task(void *params)
 
             case SEVEN_SEGMENT_COUNTDOWN:
                 handleCountdown(toDisplay);
+                break;
+
+            case SEVEN_SEGMENT_COMPETITOR:
+                display_competitor(&toDisplay.competitor);
                 break;
 
             case SEVEN_SEGMENT_SET_TIME:
@@ -624,6 +651,10 @@ esp_err_t app_lvgl_init(void)
     {
         return ESP_OK;
     }
+    if (lcd_io == NULL || lcd_panel == NULL)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
 
     // Initialize LVGL
     lvgl_port_cfg_t lvgl_cfg = {
@@ -639,7 +670,8 @@ esp_err_t app_lvgl_init(void)
     lvgl_port_display_cfg_t disp_cfg = {
         .io_handle = lcd_io,
         .panel_handle = lcd_panel,
-        .buffer_size = LCD_H_RES * LCD_DRAW_BUFF_HEIGHT * sizeof(uint16_t),
+        // The port expects pixels and multiplies by sizeof(lv_color_t) itself.
+        .buffer_size = LCD_H_RES * LCD_DRAW_BUFF_HEIGHT,
         .double_buffer = LCD_DRAW_BUFF_DOUBLE,
         .hres = LCD_H_RES,
         .vres = LCD_V_RES,
@@ -651,13 +683,17 @@ esp_err_t app_lvgl_init(void)
         .flags = {.buff_dma = true}};
     lvgl_disp = lvgl_port_add_disp(&disp_cfg);
 
-    return ESP_OK;
+    return lvgl_disp != NULL ? ESP_OK : ESP_ERR_NO_MEM;
 }
 
 static void show_firmware_status_screen(const char *text)
 {
-    ESP_ERROR_CHECK_WITHOUT_ABORT(app_lcd_init());
-    ESP_ERROR_CHECK_WITHOUT_ABORT(app_lvgl_init());
+    g_ota_ui_override_active = true;
+    if (app_lcd_init() != ESP_OK || app_lvgl_init() != ESP_OK)
+    {
+        ESP_LOGE(SEVEN_SEGMENT_TAG, "Unable to initialize firmware status display");
+        return;
+    }
 
     lvgl_port_lock(-1);
     lv_obj_t *screen = lv_scr_act();
@@ -682,19 +718,24 @@ void show_firmware_check_screen(void)
 void show_firmware_upgrade_screen(const dogdog_ota_progress_t *progress)
 {
     char text[128];
-    if (progress != NULL && progress->bytes_received > 0) {
+    if (progress != NULL) {
         if (progress->total_size > 0 && progress->progress_percent >= 0) {
+            const double received_mb = (double)progress->bytes_received / (1024.0 * 1024.0);
+            const double total_mb = (double)progress->total_size / (1024.0 * 1024.0);
             snprintf(text,
                      sizeof(text),
-                     "Firmware Upgrade %d%%\n%zu/%zu bytes",
+                     "Firmware Upgrade %d%%\n%.1f/%.1f MB",
                      progress->progress_percent,
-                     progress->bytes_received,
-                     progress->total_size);
-        } else {
+                     received_mb,
+                     total_mb);
+        } else if (progress->bytes_received >= 0) {
+            const double received_mb = (double)progress->bytes_received / (1024.0 * 1024.0);
             snprintf(text,
                      sizeof(text),
-                     "Firmware Upgrade\n%zu bytes",
-                     progress->bytes_received);
+                     "Firmware Upgrade\n%.1f MB",
+                     received_mb);
+        } else {
+            snprintf(text, sizeof(text), "Firmware Upgrade");
         }
     } else {
         snprintf(text, sizeof(text), "Firmware Upgrade");
@@ -730,6 +771,8 @@ void setupSevenSegment()
     xQueueSend(buzzerQueue, &(int){BUZZER_STARTUP}, 0);
 
     lv_scr_load_anim(timing_screen, LV_SCR_LOAD_ANIM_MOVE_TOP, 500, 0, false);
+    // Firmware checks are complete; accept normal timing and penalty updates.
+    g_ota_ui_override_active = false;
     lvgl_port_unlock();
 }
 
@@ -808,6 +851,37 @@ void setup_timing_screen()
     // set to 0
     lv_label_set_text(faults, "0");
 
+    // Keep competitor details in the lower part of the central timing column.
+    competitor_info = lv_obj_create(timing_screen);
+    lv_obj_remove_style_all(competitor_info);
+    lv_obj_set_size(competitor_info, 230, 44);
+    lv_obj_align(competitor_info, LV_ALIGN_BOTTOM_MID, 0, -20);
+    lv_obj_clear_flag(competitor_info, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_text_font(competitor_info, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(competitor_info, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_text_align(competitor_info, LV_TEXT_ALIGN_LEFT, 0);
+    lv_obj_add_flag(competitor_info, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *person_image = lv_img_create(competitor_info);
+    lv_img_set_src(person_image, &person_icon);
+    lv_obj_set_pos(person_image, 0, 2);
+
+    competitor_name = lv_label_create(competitor_info);
+    lv_label_set_text(competitor_name, "");
+    lv_label_set_long_mode(competitor_name, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(competitor_name, 206, 20);
+    lv_obj_set_pos(competitor_name, 24, 0);
+
+    lv_obj_t *dog_image = lv_img_create(competitor_info);
+    lv_img_set_src(dog_image, &dog_icon);
+    lv_obj_set_pos(dog_image, 0, 26);
+
+    competitor_dog = lv_label_create(competitor_info);
+    lv_label_set_text(competitor_dog, "");
+    lv_label_set_long_mode(competitor_dog, LV_LABEL_LONG_DOT);
+    lv_obj_set_size(competitor_dog, 206, 20);
+    lv_obj_set_pos(competitor_dog, 24, 24);
+
     // add_reset_button();
 
     const int NUM_SENSORS_LEFT = 10, NUM_SENSORS_RIGHT = 10;
@@ -864,16 +938,15 @@ void setup_pc_programm_screen()
     lv_obj_align(ths_label, LV_ALIGN_CENTER, 0, 0);
 }
 
-void setMilliseconds(long timeToSet)
+void setMilliseconds(int64_t timeToSet)
 {
     timeToSet = display_time_ms(timeToSet);
     last_displayed_time_ms = timeToSet;
-    float sec = timeToSet / 1000.0f;
-    char numberString[8]; // Enough for "9999.99\0"
-    numberString[7] = 0x00;
+    char numberString[32];
 
     // Always show two decimals, regardless of value
-    snprintf(numberString, sizeof(numberString), "%.2f", sec);
+    snprintf(numberString, sizeof(numberString), "%" PRId64 ".%02" PRId64,
+             timeToSet / 1000, (timeToSet % 1000) / 10);
 
     // TODO: Show milliseconds
     lvgl_port_lock(-1);
@@ -890,26 +963,15 @@ void setMilliseconds(long timeToSet)
     lvgl_port_unlock();
 }
 
-void setSeconds(long timeToSet)
+void setSeconds(int64_t timeToSet)
 {
-
-    int minutes = timeToSet / 60;
-    int seconds = timeToSet % 60;
-    char numberString[6];
-    numberString[5] = 0x00;
-
-    int len = snprintf(NULL, 0, "%02d:%02d", minutes, seconds);
-    char *longResult = malloc(len + 1);
-    if (!longResult)
+    if (timeToSet < 0)
     {
-        ESP_LOGE(SEVEN_SEGMENT_TAG, "Failed to allocate memory for longResult");
-        return;
+        timeToSet = 0;
     }
-    snprintf(longResult, len + 1, "%02d:%02d", minutes, seconds);
-
-    strncpy(numberString, longResult, 5);
-    ESP_LOGI(SEVEN_SEGMENT_TAG, "Setting time: %s, %s", numberString, longResult);
-    free(longResult);
+    char numberString[32];
+    snprintf(numberString, sizeof(numberString), "%02" PRId64 ":%02" PRId64,
+             timeToSet / 60, timeToSet % 60);
 
     lvgl_port_lock(-1);
     // add_reset_button();
@@ -920,13 +982,21 @@ void setSeconds(long timeToSet)
     lvgl_port_unlock();
 }
 
+static void print_serial_finish_time(void)
+{
+    printf("e%05" PRId64 ".%02" PRId64 "\n",
+           last_displayed_time_ms / 1000, (last_displayed_time_ms % 1000) / 10);
+}
+
 void add_to_history()
 {
     lvgl_port_lock(-1);
     // get time text from top label
     char *time_text = lv_label_get_text(top_label);
-    long timepanel_time_ms = displayed_time_text_to_ms(time_text);
+    int64_t timepanel_time_ms = displayed_time_text_to_ms(time_text);
     bool send_timepanel_stop = !isDis;
+    bool send_keyboard_time = false;
+    char keyboard_time_text[32];
     // get faults and refusal from their labels
     char *fault_text = lv_label_get_text(faults);
     char *refusal_text = lv_label_get_text(refusals);
@@ -943,15 +1013,7 @@ void add_to_history()
                 // the programm is simple-agility
                 // output the message: 'e00024,65\n' (the time 24,65s padded to 5 digits with leading zeros)
                 // time text is the time in seconds with 2 decimals and comma as decimal separator
-                char padded_time[9]; // 8 digits + null terminator
-                // fill padded time with zeros
-                memset(padded_time, '0', 8);
-                int length = strlen(time_text);
-                // copy time text to padded time from the end
-                memcpy(padded_time + 8 - length, time_text, length);
-                padded_time[8] = 0x00; // null terminator
-
-                printf("e%s\n", padded_time);
+                print_serial_finish_time();
             }
             else
             {
@@ -962,20 +1024,9 @@ void add_to_history()
         }
         else if (strcmp(pc_programm, "webmelden") == 0)
         {
-            // the programm is webmelden
-            // send time text to keyboard
-            if (!isDis)
-            {
-                sendKey(HID_KEY_TAB);
-                sendText(time_text);
-                sendKey(HID_KEY_ENTER);
-            }
-            else
-            {
-                sendKey(HID_KEY_TAB);
-                // sendText("15.00");
-                sendKey(HID_KEY_ENTER);
-            }
+            // Snapshot LVGL's text before releasing its lock for USB waits.
+            snprintf(keyboard_time_text, sizeof(keyboard_time_text), "%s", isDis ? "" : time_text);
+            send_keyboard_time = true;
         }
     }
     else if (IS_THS_MODE)
@@ -986,15 +1037,7 @@ void add_to_history()
             // the programm is simple-agility
             // output the message: 'e00024,65\n' (the time 24,65s padded to 5 digits with leading zeros)
             // time text is the time in seconds with 2 decimals and comma as decimal separator
-            char padded_time[9]; // 8 digits + null terminator
-            // fill padded time with zeros
-            memset(padded_time, '0', 8);
-            int length = strlen(time_text);
-            // copy time text to padded time from the end
-            memcpy(padded_time + 8 - length, time_text, length);
-            padded_time[8] = 0x00; // null terminator
-
-            printf("e%s\n", padded_time);
+            print_serial_finish_time();
         }
         else
         {
@@ -1042,6 +1085,12 @@ void add_to_history()
     }
 
     lvgl_port_unlock();
+
+    if (send_keyboard_time)
+    {
+        // Keep the complete entry together and stop after an unconfirmed report.
+        sendTextWithKeys(HID_KEY_TAB, keyboard_time_text, HID_KEY_ENTER);
+    }
 
     if (send_timepanel_stop)
     {
@@ -1161,6 +1210,10 @@ void handleCountdown(SevenSegmentDisplay toDisplay)
             {
                 displayFault(toDisplay.startFault, toDisplay.stopFault);
             }
+            else if (toDisplay.type == SEVEN_SEGMENT_COMPETITOR)
+            {
+                display_competitor(&toDisplay.competitor);
+            }
         }
     }
 
@@ -1188,12 +1241,14 @@ void cleanup_lcd_resources()
     if (lcd_panel)
     {
         esp_lcd_panel_del(lcd_panel);
+        lcd_panel = NULL;
     }
     if (lcd_io)
     {
         esp_lcd_panel_io_del(lcd_io);
+        lcd_io = NULL;
     }
-    spi_bus_free(LCD_SPI_NUM);
+    spi_bus_free(LCD_SPI_HOST);
 }
 
 void draw_connection_status(int start_alive, int end_alive)
@@ -1263,6 +1318,11 @@ void draw_sensor_status(bool *sensor_connected_left, bool *sensor_connected_righ
 
 void draw_sensor_status_single(int sensor, bool *status, int num, bool is_trigger)
 {
+    if (num > 64 || (num > 0 && status == NULL))
+    {
+        ESP_LOGW(SEVEN_SEGMENT_TAG, "Ignoring invalid sensor display state");
+        return;
+    }
     lv_obj_t *sensor_box = NULL;
     if (sensor == SENSOR_START)
     {

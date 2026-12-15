@@ -46,6 +46,18 @@ function findCurrentStarterMarker() {
 }
 
 function findCurrentStarterRow() {
+  // The live entry page also repeats tr.akt in the pending starters table.
+  // Its dedicated current form is authoritative, including when it is empty.
+  const currentForm = document.querySelector("form.wm-live-results-current");
+  if (currentForm) {
+    return currentForm.querySelector("tr.akt") ??
+      currentForm.querySelector("tr:not(.header) td")?.closest("tr") ?? null;
+  }
+
+  if (document.querySelector(".wm-live-entry-page, .wm-live-entry-body")) {
+    return null;
+  }
+
   const marker = findCurrentStarterMarker();
 
   if (marker) {
@@ -124,7 +136,18 @@ function sendCurrentStarter() {
   }
 
   lastSentKey = key;
-  chrome.runtime.sendMessage({ type: "STARTER_UPDATE", payload: starter }).catch(() => {});
+  const retry = (error) => {
+    if (lastSentKey === key) lastSentKey = "";
+    console.warn("DogDog starter update failed; the next scan will retry. If the extension was reloaded, refresh this page.", error);
+  };
+  try {
+    chrome.runtime.sendMessage({ type: "STARTER_UPDATE", payload: starter }).then((response) => {
+      if (!response?.ok) retry(new Error(response?.error || "Starter update was not acknowledged."));
+    }, retry);
+  } catch (error) {
+    // Reloading an extension invalidates existing content scripts synchronously.
+    retry(error);
+  }
 }
 
 function scheduleScan() {
@@ -142,5 +165,7 @@ window.setInterval(sendCurrentStarter, SCAN_INTERVAL_MS);
 new MutationObserver(scheduleScan).observe(document.documentElement, {
   childList: true,
   subtree: true,
-  characterData: true
+  characterData: true,
+  attributes: true,
+  attributeFilter: ["class"]
 });

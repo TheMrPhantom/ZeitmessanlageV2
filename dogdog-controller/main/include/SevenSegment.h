@@ -16,17 +16,23 @@
 #include "soc/soc.h"
 #include "LoraNetwork.h"
 #include "OTA.h"
+#include "TimepanelProtocol.h"
 
 #define IS_THS_MODE (strcmp(pc_programm, "ths") == 0)
 #define IS_SIMPLE_AGILITY_MODE (strcmp(pc_programm, "simple-agility") == 0)
 
 typedef struct SevenSegmentDisplay
 {
-    int time;
+    int64_t time;
     int type;
     int startFault;            // 1 = Bad Signal; 2 = Fault
     int stopFault;             // 1 = Bad Signal; 2 = Fault
     SensorStatus sensorStatus; // Used for SEVEN_SEGMENT_SENSOR_STATUS
+    int progress_percent;
+    size_t bytes_received;
+    size_t total_size;
+    bool ota_ui_override;
+    TimepanelCompetitorPayload competitor;
 } SevenSegmentDisplay;
 
 typedef struct HistoryEntry
@@ -63,8 +69,8 @@ void draw_connection_status(int start_alive, int end_alive);
 void add_to_history();
 void draw_history_element(HistoryEntry *entry, int index);
 /* Adapt to LCD */
-void setMilliseconds(long timeToSet);
-void setSeconds(long timeToSet);
+void setMilliseconds(int64_t timeToSet);
+void setSeconds(int64_t timeToSet);
 void displayFault(int start, int stop);
 void add_reset_button();
 void del_reset_button();
@@ -90,6 +96,8 @@ void reset_btn_event_cb(lv_event_t *e);
 #define SEVEN_SEGMENT_DIS_PREVIEW 11
 #define SEVEN_SEGMENT_DIS_PREVIEW_REVERT 12
 #define SEVEN_SEGMENT_DIS_PREVIEW_CONFIRM 13
+#define SEVEN_SEGMENT_OTA_STATUS 14
+#define SEVEN_SEGMENT_COMPETITOR 15
 
 /* LCD size */
 #define LCD_H_RES (480)
