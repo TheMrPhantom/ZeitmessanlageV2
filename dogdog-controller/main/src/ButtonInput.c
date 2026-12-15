@@ -47,6 +47,7 @@ typedef struct
 {
     bool pressed;
     TickType_t last_press;
+    TickType_t last_release;
     TickType_t observed_at;
 } button_input_state_t;
 
@@ -77,11 +78,23 @@ static bool accept_button_transition(button_input_state_t *state, const sensor_i
 
     if (pressed)
     {
+        // After a long hold, the press cooldown has already expired. Debounce
+        // reset against its release too, so release bounce cannot cancel the
+        // parcours timer that the same hold just started.
+        if (event->pinNumber == BUTTON_INPUT_GPIO_TYPE_RESET &&
+            (TickType_t)(event->captured_at - state->last_release) < pdMS_TO_TICKS(300))
+        {
+            return false;
+        }
         if ((TickType_t)(event->captured_at - state->last_press) < pdMS_TO_TICKS(300))
         {
             return false;
         }
         state->last_press = event->captured_at;
+    }
+    else
+    {
+        state->last_release = event->captured_at;
     }
     return true;
 }
@@ -197,9 +210,9 @@ void Button_Input_Task(void *params)
 
     sensor_interrupt_t sensor_interrupt;
 
-    const TickType_t reset_release_debounce = pdMS_TO_TICKS(30);
+    const TickType_t reset_release_settle_time = pdMS_TO_TICKS(30);
     TickType_t reset_pressed = xTaskGetTickCount();
-    TickType_t reset_released = reset_pressed - reset_release_debounce;
+    TickType_t reset_released = reset_pressed - reset_release_settle_time;
     TickType_t dis_pressed = reset_pressed;
     bool reset_press_pending = false;
     bool dis_ignore_until_release = false;
@@ -243,6 +256,7 @@ void Button_Input_Task(void *params)
         TickType_t now = xTaskGetTickCount();
         button_state[i].pressed = gpio_get_level(sensorButtonPins[i]) == 0;
         button_state[i].last_press = now - pdMS_TO_TICKS(300);
+        button_state[i].last_release = now - pdMS_TO_TICKS(300);
         button_state[i].observed_at = now;
     }
 
@@ -289,7 +303,7 @@ void Button_Input_Task(void *params)
                 {
                     reset_released = event.captured_at;
                 }
-                else if ((TickType_t)(event.captured_at - reset_released) >= reset_release_debounce)
+                else
                 {
                     // Finish a released press before a later press from the same queue batch.
                     if (reset_press_pending)
@@ -438,7 +452,7 @@ void Button_Input_Task(void *params)
         }
 
         if (reset_press_pending && !reset_held &&
-            (TickType_t)(now - reset_released) >= reset_release_debounce)
+            (TickType_t)(now - reset_released) >= reset_release_settle_time)
         {
             reset_press_pending = false;
             queue_reset_button_command(TIMER_RESET);
