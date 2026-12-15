@@ -3,7 +3,7 @@ services:
     build: .
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "9028:8000"
     environment:
       DATA_DIR: /data
       GITHUB_OWNER: TheMrPhantom
@@ -13,7 +13,5 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
     volumes:
-      - ota-relay-data:/data
+      - ./ota-relay-data:/data
 
-volumes:
-  ota-relay-data:
