@@ -159,10 +159,14 @@ static void queue_reset_button_command(int command)
         {
             printf("e00000,00\n");
         }
-        else
+        else if (IS_THS_MODE)
         {
             sendKey(HID_KEY_N);
         }
+        // else if (IS_SIMPLE_AGILITY_MODE)
+        // {
+        //     sendKey(HID_KEY_N);
+        // }
     }
 }
 
